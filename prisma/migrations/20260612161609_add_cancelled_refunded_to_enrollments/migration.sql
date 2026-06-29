@@ -1,0 +1,2 @@
+ALTER TABLE "enrollments" ADD COLUMN IF NOT EXISTS "cancelled_at" TIMESTAMP(3);
+ALTER TABLE "enrollments" ADD COLUMN IF NOT EXISTS "refunded_at" TIMESTAMP(3);

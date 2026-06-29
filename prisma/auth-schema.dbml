@@ -1,0 +1,232 @@
+// Nexa Learn — auth / identity schema (DBML). Mirrors prisma/schema.prisma.
+
+Enum RoleName {
+  STUDENT
+  INSTRUCTOR
+  ADMIN
+}
+
+Enum OAuthProvider {
+  GOOGLE
+  FACEBOOK
+  GITHUB
+}
+
+Enum TwoFactorMethod {
+  TOTP
+  SMS
+}
+
+Table tenants {
+  id uuid [pk, default: `uuid()`]
+  slug varchar [unique, not null]
+  name varchar [not null]
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+}
+
+Table users {
+  id uuid [pk, default: `uuid()`]
+  username varchar [unique, not null]
+  email varchar [unique, not null]
+  password_hash text [not null, note: 'Argon2id; salt embedded in hash']
+  first_name varchar
+  last_name varchar
+  bio text
+  profile_picture_url text
+  is_active boolean [not null, default: true]
+  is_verified boolean [not null, default: false]
+  is_deleted boolean [not null, default: false]
+  deleted_at timestamp
+  failed_login_attempts int [not null, default: 0]
+  locked_until timestamp
+  last_login_at timestamp
+  tenant_id uuid [ref: > tenants.id, note: 'optional multi-tenant']
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+
+  indexes {
+    (tenant_id)
+    (email)
+    (username)
+    (is_deleted)
+    (created_at)
+  }
+}
+
+Table roles {
+  id uuid [pk, default: `uuid()`]
+  name RoleName [unique, not null]
+  description text
+  created_at timestamp [not null, default: `now()`]
+}
+
+Table user_roles {
+  user_id uuid [ref: > users.id, not null]
+  role_id uuid [ref: > roles.id, not null]
+  assigned_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (role_id)
+  }
+
+  Note: 'Composite PK (user_id, role_id)'
+}
+
+Table permissions {
+  id uuid [pk, default: `uuid()`]
+  code varchar [unique, not null]
+  description text
+  created_at timestamp [not null, default: `now()`]
+}
+
+Table role_permissions {
+  role_id uuid [ref: > roles.id, not null]
+  permission_id uuid [ref: > permissions.id, not null]
+
+  indexes {
+    (permission_id)
+  }
+
+  Note: 'Composite PK (role_id, permission_id)'
+}
+
+Table oauth_accounts {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  provider OAuthProvider [not null]
+  provider_user_id varchar [not null]
+  encrypted_access_token bytea [note: 'AES-GCM ciphertext']
+  encrypted_refresh_token bytea
+  access_token_expires_at timestamp
+  refresh_token_expires_at timestamp
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+
+  indexes {
+    (user_id)
+    (provider)
+    (provider, provider_user_id) [unique]
+  }
+}
+
+Table sessions {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  refresh_token_hash text [not null]
+  user_agent text
+  ip_address varchar
+  device_label varchar
+  device_fingerprint varchar
+  geo_country varchar
+  geo_city varchar
+  last_active_at timestamp [not null, default: `now()`]
+  expires_at timestamp
+  revoked_at timestamp
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+
+  indexes {
+    (user_id)
+    (user_id, revoked_at)
+    (expires_at)
+  }
+}
+
+Table login_history {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  ip_address varchar
+  user_agent text
+  geo_country varchar
+  geo_city varchar
+  succeeded boolean [not null]
+  failure_reason text
+  created_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (user_id, created_at)
+    (created_at)
+  }
+}
+
+Table email_verification_tokens {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  token_hash varchar [unique, not null]
+  expires_at timestamp [not null]
+  consumed_at timestamp
+  created_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (user_id)
+    (expires_at)
+  }
+}
+
+Table password_reset_tokens {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  token_hash varchar [unique, not null]
+  expires_at timestamp [not null]
+  consumed_at timestamp
+  created_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (user_id)
+    (expires_at)
+  }
+}
+
+Table two_factor_auth {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [unique, ref: - users.id, not null]
+  method TwoFactorMethod [not null]
+  encrypted_secret bytea
+  phone_e164 varchar
+  is_enabled boolean [not null, default: false]
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null]
+}
+
+Table backup_codes {
+  id uuid [pk, default: `uuid()`]
+  user_id uuid [ref: > users.id, not null]
+  code_hash varchar [not null]
+  used_at timestamp
+  created_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (user_id)
+    (user_id, used_at)
+  }
+}
+
+Table audit_logs {
+  id uuid [pk, default: `uuid()`]
+  actor_user_id uuid [ref: > users.id]
+  subject_user_id uuid [ref: > users.id]
+  entity_type varchar [not null]
+  entity_id varchar
+  action varchar [not null]
+  metadata jsonb
+  ip_address varchar
+  created_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (entity_type, entity_id)
+    (actor_user_id)
+    (subject_user_id)
+    (created_at)
+  }
+}
+
+Ref: user_roles.user_id > users.id [delete: cascade]
+Ref: user_roles.role_id > roles.id [delete: cascade]
+Ref: oauth_accounts.user_id > users.id [delete: cascade]
+Ref: sessions.user_id > users.id [delete: cascade]
+Ref: login_history.user_id > users.id [delete: cascade]
+Ref: email_verification_tokens.user_id > users.id [delete: cascade]
+Ref: password_reset_tokens.user_id > users.id [delete: cascade]
+Ref: two_factor_auth.user_id - users.id [delete: cascade]
+Ref: backup_codes.user_id > users.id [delete: cascade]

@@ -1,0 +1,1265 @@
+// Normalized auth schema (PostgreSQL). Table names use snake_case via @@map.
+// Security notes:
+// - Passwords: Argon2id hash only (salt is embedded in the Argon2 encoded string).
+// - OAuth access/refresh & TOTP secrets: store only application-layer ciphertext in `Bytes` columns
+//   (e.g. AES-256-GCM with a dedicated DATA_ENCRYPTION_KEY); never persist provider tokens in plain text.
+// - Email verification / password reset / backup codes: store only hashes of secrets (same pattern as refresh tokens).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// --- Enums ---
+
+enum RoleName {
+  STUDENT
+  INSTRUCTOR
+  ADMIN
+}
+
+enum OAuthProvider {
+  GOOGLE
+  FACEBOOK
+  GITHUB
+}
+
+enum TwoFactorMethod {
+  TOTP
+  SMS
+}
+
+// --- Instructor Management ---
+
+enum InstructorApplicationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// Single instructor onboarding application per-user-at-a-time.
+model InstructorApplication {
+  id              String                      @id @default(uuid())
+  userId          String                      @map("user_id")
+  user            User                        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  status          InstructorApplicationStatus @default(PENDING)
+  reviewedBy      String?                     @map("reviewed_by")
+  rejectionReason String?                     @map("rejection_reason") @db.Text
+  submittedAt     DateTime                    @default(now()) @map("submitted_at")
+  reviewedAt      DateTime?                   @map("reviewed_at")
+  createdAt       DateTime                    @default(now()) @map("created_at")
+  updatedAt       DateTime                    @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@index([status])
+  @@map("instructor_applications")
+}
+
+/// Instructor profile displayed on course pages.
+model InstructorProfile {
+  id          String   @id @default(uuid())
+  userId      String   @unique @map("user_id")
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName String?  @map("display_name") @db.VarChar(100)
+  bio         String?  @db.Text
+  avatarUrl   String?  @map("avatar_url") @db.Text
+  websiteUrl  String?  @map("website_url") @db.Text
+  linkedinUrl String?  @map("linkedin_url") @db.Text
+  isPublic    Boolean  @default(true) @map("is_public")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("instructor_profiles")
+}
+
+// --- Multi-tenant (optional) ---
+
+model Tenant {
+  id        String   @id @default(uuid())
+  slug      String   @unique
+  name      String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  users User[]
+
+  @@map("tenants")
+}
+
+model User {
+  id                  String    @id @default(uuid())
+  username            String    @unique
+  email               String    @unique
+  /// Argon2id hash; salt is part of the encoded hash — no separate salt column required.
+  passwordHash        String    @map("password_hash")
+  firstName           String?   @map("first_name")
+  lastName            String?   @map("last_name")
+  bio                 String?   @db.Text
+  profilePictureUrl   String?   @map("profile_picture_url") @db.Text
+  isActive            Boolean   @default(true) @map("is_active")
+  isVerified          Boolean   @default(false) @map("is_verified")
+  isDeleted           Boolean   @default(false) @map("is_deleted")
+  deletedAt           DateTime? @map("deleted_at")
+  failedLoginAttempts Int       @default(0) @map("failed_login_attempts")
+  lockedUntil         DateTime? @map("locked_until")
+  lastLoginAt         DateTime? @map("last_login_at")
+  tenantId            String?   @map("tenant_id")
+  tenant              Tenant?   @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  userRoles               UserRole[]
+  oauthAccounts           OAuthAccount[]
+  sessions                Session[]
+  loginHistory            LoginHistory[]
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+  twoFactorAuth           TwoFactorAuth?
+  backupCodes             BackupCode[]
+  auditLogsAsActor        AuditLog[]               @relation("AuditActor")
+  auditLogsAsSubject      AuditLog[]               @relation("AuditSubject")
+  enrollments             Enrollment[]
+  instructorApplications  InstructorApplication[]
+  instructorProfile       InstructorProfile?
+  reviews                 Review[]
+  reviewFlags             ReviewFlag[]             @relation("ReviewFlagReporter")
+  quizAttempts            QuizAttempt[]
+  discussionThreads       DiscussionThread[]       @relation("DiscussionThreadAuthor")
+  discussionThreadsPinned DiscussionThread[]       @relation("DiscussionThreadPinnedBy")
+  discussionPosts         DiscussionPost[]         @relation("DiscussionPostAuthor")
+  discussionThreadUpvotes DiscussionThreadUpvote[]
+  discussionPostUpvotes   DiscussionPostUpvote[]
+  notifications           Notification[]
+
+  @@index([tenantId])
+  @@index([email])
+  @@index([username])
+  @@index([isDeleted])
+  @@index([createdAt])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(uuid())
+  name        RoleName @unique
+  description String?  @db.Text
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  userRoles       UserRole[]
+  rolePermissions RolePermission[]
+
+  @@map("roles")
+}
+
+/// M:N users ↔ roles (composite PK = 3NF junction).
+model UserRole {
+  userId     String   @map("user_id")
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  roleId     String   @map("role_id")
+  role       Role     @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  assignedAt DateTime @default(now()) @map("assigned_at")
+
+  @@id([userId, roleId])
+  @@index([roleId])
+  @@map("user_roles")
+}
+
+/// Fine-grained permissions (optional RBAC extension).
+model Permission {
+  id          String   @id @default(uuid())
+  code        String   @unique
+  description String?  @db.Text
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String     @map("role_id")
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId String     @map("permission_id")
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@index([permissionId])
+  @@map("role_permissions")
+}
+
+model OAuthAccount {
+  id                    String        @id @default(uuid())
+  userId                String        @map("user_id")
+  user                  User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  provider              OAuthProvider
+  providerUserId        String        @map("provider_user_id")
+  /// Ciphertext only (app-level encryption).
+  encryptedAccessToken  Bytes?        @map("encrypted_access_token")
+  encryptedRefreshToken Bytes?        @map("encrypted_refresh_token")
+  accessTokenExpiresAt  DateTime?     @map("access_token_expires_at")
+  refreshTokenExpiresAt DateTime?     @map("refresh_token_expires_at")
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+
+  @@unique([provider, providerUserId], name: "oauth_provider_user_unique")
+  @@index([userId])
+  @@index([provider])
+  @@map("oauth_accounts")
+}
+
+/// Login session / refresh-token family. Only a hash of the current refresh token is stored.
+model Session {
+  id                String    @id @default(uuid())
+  userId            String    @map("user_id")
+  user              User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  refreshTokenHash  String    @map("refresh_token_hash")
+  userAgent         String?   @map("user_agent") @db.Text
+  ipAddress         String?   @map("ip_address")
+  deviceLabel       String?   @map("device_label")
+  deviceFingerprint String?   @map("device_fingerprint")
+  geoCountry        String?   @map("geo_country")
+  geoCity           String?   @map("geo_city")
+  lastActiveAt      DateTime  @default(now()) @map("last_active_at")
+  expiresAt         DateTime? @map("expires_at")
+  revokedAt         DateTime? @map("revoked_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@index([userId])
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model LoginHistory {
+  id            String   @id @default(uuid())
+  userId        String   @map("user_id")
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  ipAddress     String?  @map("ip_address")
+  userAgent     String?  @map("user_agent") @db.Text
+  geoCountry    String?  @map("geo_country")
+  geoCity       String?  @map("geo_city")
+  succeeded     Boolean
+  failureReason String?  @map("failure_reason") @db.Text
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([createdAt])
+  @@map("login_history")
+}
+
+/// Single-use verification flow; store hash of the secret token only.
+model EmailVerificationToken {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash  String    @unique @map("token_hash")
+  expiresAt  DateTime  @map("expires_at")
+  consumedAt DateTime? @map("consumed_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("password_reset_tokens")
+}
+
+/// 1:1 with User — separate row PK for simpler migrations and future method splits.
+model TwoFactorAuth {
+  id              String          @id @default(uuid())
+  userId          String          @unique @map("user_id")
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  method          TwoFactorMethod
+  /// Encrypted TOTP secret (or null when SMS-only and secret lives in HSM/KMS pattern).
+  encryptedSecret Bytes?          @map("encrypted_secret")
+  phoneE164       String?         @map("phone_e164")
+  isEnabled       Boolean         @default(false) @map("is_enabled")
+  createdAt       DateTime        @default(now()) @map("created_at")
+  updatedAt       DateTime        @updatedAt @map("updated_at")
+
+  @@map("two_factor_auth")
+}
+
+/// Hashed backup codes (never store plaintext).
+model BackupCode {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  codeHash  String    @map("code_hash")
+  usedAt    DateTime? @map("used_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([userId])
+  @@index([userId, usedAt])
+  @@map("backup_codes")
+}
+
+model AuditLog {
+  id            String   @id @default(uuid())
+  actorUserId   String?  @map("actor_user_id")
+  actorUser     User?    @relation("AuditActor", fields: [actorUserId], references: [id], onDelete: SetNull)
+  subjectUserId String?  @map("subject_user_id")
+  subjectUser   User?    @relation("AuditSubject", fields: [subjectUserId], references: [id], onDelete: SetNull)
+  entityType    String   @map("entity_type")
+  entityId      String?  @map("entity_id")
+  action        String
+  metadata      Json?
+  ipAddress     String?  @map("ip_address")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@index([entityType, entityId])
+  @@index([actorUserId])
+  @@index([subjectUserId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+// ── Enums ──────────────────────────────────────────────────────────────────
+
+enum CourseLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  ALL_LEVELS
+}
+
+enum CourseStatus {
+  DRAFT
+  UNDER_REVIEW
+  PUBLISHED
+  ARCHIVED
+}
+
+enum LessonContentType {
+  VIDEO
+  ARTICLE
+  AUDIO
+  PDF
+  INTERACTIVE
+  EXTERNAL_LINK
+}
+
+enum OutboxStatus {
+  PENDING
+  PROCESSING
+  PROCESSED
+  FAILED
+}
+
+enum PaymentStatus {
+  CREATED
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+}
+
+enum PaymentProvider {
+  stripe
+}
+
+enum TransactionType {
+  CHARGE
+  REFUND
+}
+
+enum EnrollmentStatus {
+  PENDING
+  ACTIVE
+  CANCELLED
+  REFUNDED
+}
+
+enum ReviewStatus {
+  PUBLISHED
+  FLAGGED
+  HIDDEN
+}
+
+enum ReviewFlagReason {
+  AUTO_TOXICITY
+  AUTO_SPAM_LINKS
+  USER_REPORTED
+  INSTRUCTOR_DISPUTE
+}
+
+enum ReviewFlagStatus {
+  OPEN
+  UPHELD
+  DISMISSED
+}
+
+// ── Models ─────────────────────────────────────────────────────────────────
+
+model Course {
+  id               BigInt       @id @default(autoincrement())
+  instructorId     BigInt
+  categoryId       BigInt?
+  title            String       @db.VarChar(200)
+  subtitle         String?      @db.VarChar(300)
+  description      String?      @db.Text
+  language         String       @default("en") @db.VarChar(10)
+  level            CourseLevel  @default(ALL_LEVELS)
+  thumbnailUrl     String?      @db.Text
+  previewVideoUrl  String?      @db.Text
+  status           CourseStatus @default(DRAFT)
+  isFree           Boolean      @default(false)
+  basePrice        Decimal      @default(0) @db.Decimal(10, 2)
+  ratingAvg        Decimal      @default(0) @db.Decimal(3, 2)
+  totalEnrollments Int          @default(0)
+  isDeleted        Boolean      @default(false)
+  version          Int          @default(0)
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  modules       Module[]
+  enrollments   Enrollment[]
+  reviews       Review[]
+  ratingSummary CourseRatingSummary?
+
+  @@index([instructorId])
+  @@index([categoryId])
+  @@index([status])
+  @@index([isDeleted])
+  @@map("courses")
+}
+
+model Enrollment {
+  id          String           @id @default(uuid())
+  userId      String           @map("user_id")
+  user        User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  courseId    BigInt           @map("course_id")
+  course      Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  status      EnrollmentStatus
+  activatedAt DateTime?        @map("activated_at")
+  cancelledAt DateTime?        @map("cancelled_at")
+  refundedAt  DateTime?        @map("refunded_at")
+  createdAt   DateTime         @default(now()) @map("created_at")
+  updatedAt   DateTime         @updatedAt @map("updated_at")
+
+  @@unique([userId, courseId])
+  @@index([courseId])
+  @@index([userId])
+  @@index([status])
+  @@map("enrollments")
+}
+
+model EnrollmentAuditLog {
+  id           String   @id @default(uuid())
+  userId       String   @map("user_id")
+  courseId     BigInt   @map("course_id")
+  enrollmentId String?  @map("enrollment_id")
+  action       String
+  metadata     Json?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@index([userId, courseId])
+  @@index([createdAt])
+  @@map("enrollment_audit_logs")
+}
+
+model EnrollmentCommandIdempotency {
+  key                String   @id
+  requestFingerprint String   @map("request_fingerprint")
+  response           Json
+  createdAt          DateTime @default(now()) @map("created_at")
+  expiresAt          DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("enrollment_command_idempotency")
+}
+
+/// CQRS-lite read model for refund policy & analytics (updated by application/workers).
+model CourseProgressSnapshot {
+  userId               String    @map("user_id")
+  courseId             BigInt    @map("course_id")
+  completedLessonCount Int       @default(0) @map("completed_lesson_count")
+  lastActivityAt       DateTime? @map("last_activity_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  @@id([userId, courseId])
+  @@index([courseId])
+  @@map("course_progress_snapshots")
+}
+
+model Module {
+  id          BigInt   @id @default(autoincrement())
+  courseId    BigInt
+  title       String   @db.VarChar(200)
+  description String?  @db.Text
+  orderIndex  Int
+  isPublished Boolean  @default(false)
+  isDeleted   Boolean  @default(false)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  course  Course   @relation(fields: [courseId], references: [id])
+  lessons Lesson[]
+
+  @@unique([courseId, orderIndex])
+  @@index([courseId])
+  @@map("modules")
+}
+
+model Lesson {
+  id           BigInt            @id @default(autoincrement())
+  moduleId     BigInt
+  title        String            @db.VarChar(200)
+  contentType  LessonContentType @default(VIDEO)
+  contentUrl   String?           @db.Text
+  durationSecs Int?
+  orderIndex   Int
+  isPreview    Boolean           @default(false)
+  isPublished  Boolean           @default(false)
+  isDeleted    Boolean           @default(false)
+  transcript   String?           @db.Text
+  // Phase 7: value reference to the Media-context VideoAsset (uuid). No Prisma
+  // relation/FK — cross-context boundary, mirroring how courseId/instructorId
+  // are referenced elsewhere. Null => use legacy contentUrl for playback.
+  videoAssetId String?           @map("video_asset_id")
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+
+  module Module  @relation(fields: [moduleId], references: [id])
+  media  Media[]
+  quiz   Quiz?
+
+  @@unique([moduleId, orderIndex])
+  @@index([moduleId])
+  @@map("lessons")
+}
+
+model Media {
+  id            BigInt   @id @default(autoincrement())
+  lessonId      BigInt
+  fileName      String   @db.VarChar(255)
+  fileUrl       String   @db.Text
+  fileType      String   @db.VarChar(100)
+  fileSizeBytes BigInt
+  createdAt     DateTime @default(now())
+
+  lesson Lesson @relation(fields: [lessonId], references: [id])
+
+  @@index([lessonId])
+  @@map("media")
+}
+
+model OutboxEvent {
+  id          String       @id @default(uuid())
+  eventName   String       @map("event_name")
+  payload     Json
+  status      OutboxStatus @default(PENDING)
+  retries     Int          @default(0)
+  availableAt DateTime     @default(now()) @map("available_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+  processedAt DateTime?    @map("processed_at")
+
+  @@index([status, availableAt])
+  @@map("outbox_events")
+}
+
+model ProcessedEvent {
+  id        String   @id @default(uuid())
+  eventId   String   @unique @map("event_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("processed_events")
+}
+
+model IdempotencyRecord {
+  key       String   @id
+  response  Json
+  createdAt DateTime @default(now()) @map("created_at")
+  expiresAt DateTime @map("expires_at")
+
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+// ── Phase 3: Progress tracking (separate bounded context) ────────────────────
+
+model LessonProgress {
+  id             String    @id @default(uuid())
+  userId         String    @map("user_id")
+  lessonId       BigInt    @map("lesson_id")
+  watchedSeconds Int       @default(0) @map("watched_seconds")
+  completed      Boolean   @default(false)
+  lastPosition   Int       @default(0) @map("last_position")
+  completedAt    DateTime? @map("completed_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  @@unique([userId, lessonId])
+  @@index([lessonId])
+  @@index([userId])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("lesson_progress")
+}
+
+/// Projection: course progress read model (not an aggregate).
+model CourseProgressView {
+  userId                 String   @map("user_id")
+  courseId               BigInt   @map("course_id")
+  totalLessons           Int      @default(0) @map("total_lessons")
+  completedLessons       Int      @default(0) @map("completed_lessons")
+  progressPercentage     Int      @default(0) @map("progress_percentage")
+  courseCompletedEmitted Boolean  @default(false) @map("course_completed_emitted")
+  updatedAt              DateTime @updatedAt @map("updated_at")
+
+  @@id([userId, courseId])
+  @@index([courseId])
+  @@map("course_progress_views")
+}
+
+/// Projection: resume playback location (last seen lesson + position).
+model ResumeView {
+  userId       String   @map("user_id")
+  courseId     BigInt   @map("course_id")
+  lastLessonId BigInt   @map("last_lesson_id")
+  lastPosition Int      @default(0) @map("last_position")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@id([userId, courseId])
+  @@index([courseId])
+  @@index([lastLessonId])
+  @@map("resume_views")
+}
+
+/// Projection: simple lesson analytics counters.
+model LessonAnalytics {
+  lessonId            BigInt   @id @map("lesson_id")
+  views               Int      @default(0)
+  completions         Int      @default(0)
+  starts              Int      @default(0)
+  avgWatchTime        Float    @default(0) @map("avg_watch_time")
+  totalWatchTime      BigInt   @default(0) @map("total_watch_time")
+  totalProgressEvents Int      @default(0) @map("total_progress_events")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  @@map("lesson_analytics")
+}
+
+/// Idempotency ledger for projection handlers (per handler+event).
+model ProjectionEventLedger {
+  id          String   @id @default(uuid())
+  eventId     String   @map("event_id")
+  handlerName String   @map("handler_name")
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@unique([eventId, handlerName])
+  @@index([eventId])
+  @@map("projection_event_ledger")
+}
+
+/// Per-user state for analytics aggregation deltas (to avoid double counting).
+model LessonAnalyticsUserState {
+  userId                    String   @map("user_id")
+  lessonId                  BigInt   @map("lesson_id")
+  lastWatchedSecondsApplied Int      @default(0) @map("last_watched_seconds_applied")
+  updatedAt                 DateTime @updatedAt @map("updated_at")
+
+  @@id([userId, lessonId])
+  @@index([lessonId])
+  @@map("lesson_analytics_user_states")
+}
+
+/// First view marker used to emit LessonViewedEvent exactly once per user+lesson.
+model LessonView {
+  id       String   @id @default(uuid())
+  userId   String   @map("user_id")
+  lessonId BigInt   @map("lesson_id")
+  viewedAt DateTime @default(now()) @map("viewed_at")
+
+  @@unique([userId, lessonId])
+  @@index([lessonId])
+  @@index([userId])
+  @@map("lesson_views")
+}
+
+// ── Phase 4: Payments & monetization (separate bounded context) ──────────────
+
+model CoursePrice {
+  courseId  BigInt   @id @map("course_id")
+  amount    Int      @default(0)
+  currency  String   @default("usd") @db.VarChar(10)
+  isFree    Boolean  @default(false) @map("is_free")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([isFree])
+  @@map("course_prices")
+}
+
+// ── Phase 4: Course discovery & search (Search bounded context) ─────────────
+
+model CourseSearchIndex {
+  courseId        BigInt    @id @map("course_id")
+  title           String    @db.VarChar(200)
+  description     String?   @db.Text
+  instructorId    BigInt    @map("instructor_id")
+  instructorName  String?   @map("instructor_name") @db.VarChar(100)
+  categoryId      BigInt?   @map("category_id")
+  categoryName    String?   @map("category_name") @db.VarChar(160)
+  language        String    @default("en") @db.VarChar(10)
+  level           String    @db.VarChar(32)
+  priceInCents    Int       @default(0) @map("price_in_cents")
+  enrollmentCount Int       @default(0) @map("enrollment_count")
+  ratingAvg       Decimal?  @map("rating_avg") @db.Decimal(3, 2)
+  thumbnailUrl    String?   @map("thumbnail_url") @db.Text
+  status          String    @default("PUBLISHED") @db.VarChar(32)
+  isDeleted       Boolean   @default(false) @map("is_deleted")
+  isActive        Boolean   @default(true) @map("is_active")
+  publishedAt     DateTime? @map("published_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@index([isDeleted])
+  @@index([isActive])
+  @@index([language])
+  @@index([level])
+  @@index([categoryId])
+  @@index([instructorId])
+  @@map("course_search_index")
+}
+
+model SearchInstructor {
+  id          String   @id @default(uuid())
+  userId      BigInt   @unique @map("user_id")
+  displayName String?  @map("display_name") @db.VarChar(100)
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@map("search_instructors")
+}
+
+model SearchCategory {
+  id          BigInt   @id @default(autoincrement())
+  parentId    BigInt?  @map("parent_id")
+  name        String   @db.VarChar(160)
+  slug        String   @unique @db.VarChar(180)
+  description String?  @db.Text
+  iconUrl     String?  @map("icon_url") @db.Text
+  isActive    Boolean  @default(true) @map("is_active")
+  orderIndex  Int      @default(0) @map("order_index")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  @@index([parentId])
+  @@index([isActive])
+  @@index([orderIndex])
+  @@map("search_categories")
+}
+
+model PaymentIntent {
+  id          String          @id @default(uuid())
+  userId      String          @map("user_id")
+  courseId    BigInt          @map("course_id")
+  amount      Int
+  currency    String          @db.VarChar(10)
+  status      PaymentStatus   @default(CREATED)
+  provider    PaymentProvider @default(stripe)
+  providerRef String?         @unique @map("provider_ref") @db.VarChar(255)
+  expiresAt   DateTime        @map("expires_at")
+  paidAt      DateTime?       @map("paid_at")
+  failedAt    DateTime?       @map("failed_at")
+  refundedAt  DateTime?       @map("refunded_at")
+  createdAt   DateTime        @default(now()) @map("created_at")
+  updatedAt   DateTime        @updatedAt @map("updated_at")
+
+  @@index([userId, courseId])
+  @@index([courseId])
+  @@index([status])
+  @@index([status, expiresAt])
+  @@index([createdAt])
+  @@map("payment_intents")
+}
+
+model Transaction {
+  id          String          @id @default(uuid())
+  userId      String          @map("user_id")
+  courseId    BigInt          @map("course_id")
+  amount      Int
+  currency    String          @db.VarChar(10)
+  type        TransactionType
+  provider    PaymentProvider @default(stripe)
+  providerRef String          @map("provider_ref") @db.VarChar(255)
+  createdAt   DateTime        @default(now()) @map("created_at")
+
+  @@unique([providerRef, type])
+  @@index([userId, courseId])
+  @@index([providerRef])
+  @@index([courseId])
+  @@map("transactions")
+}
+
+/// Separate domain: learning streak.
+model UserStreak {
+  userId        String    @id @map("user_id")
+  currentStreak Int       @default(0) @map("current_streak")
+  lastActiveAt  DateTime? @map("last_active_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  @@map("user_streaks")
+}
+
+/// Separate domain: certificates.
+/// After editing this model, run: npx prisma generate
+model Certificate {
+  id             String   @id @default(uuid())
+  userId         String   @map("user_id")
+  courseId       BigInt   @map("course_id")
+  issuedAt       DateTime @default(now()) @map("issued_at")
+  certificateUrl String   @map("certificate_url") @db.Text
+
+  // ── Phase 6: verifiable, shareable credential ──────────────────────────────
+  // Public, high-entropy verifier (256-bit, hex). Backfilled for legacy rows.
+  verificationCode String  @unique(map: "certificates_verification_code_idx") @map("verification_code") @db.VarChar(64)
+  // Lazily populated on first PDF request once S3 lands (Phase 7); null until then.
+  pdfUrl           String? @map("pdf_url") @db.Text
+
+  // Issuance-time snapshots (a credential attests facts as of issuance, not live).
+  // Nullable for pre-Phase-6 rows; the issuer handler always sets them on new rows.
+  studentName    String? @map("student_name") @db.VarChar(200)
+  courseName     String? @map("course_name") @db.VarChar(200)
+  instructorName String? @map("instructor_name") @db.VarChar(200)
+
+  @@unique([userId, courseId])
+  @@index([courseId])
+  @@index([userId])
+  @@map("certificates")
+}
+
+// ── Phase 5: Reviews & ratings (separate bounded context) ────────────────────
+
+model Review {
+  id        String       @id @default(uuid())
+  userId    String       @map("user_id")
+  courseId  BigInt       @map("course_id")
+  rating    Int
+  title     String?      @db.VarChar(200)
+  body      String?      @db.Text
+  status    ReviewStatus @default(PUBLISHED)
+  isDeleted Boolean      @default(false) @map("is_deleted")
+  editedAt  DateTime?    @map("edited_at")
+  version   Int          @default(0)
+  createdAt DateTime     @default(now()) @map("created_at")
+  updatedAt DateTime     @updatedAt @map("updated_at")
+
+  user   User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  course Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  flags  ReviewFlag[]
+
+  @@unique([userId, courseId])
+  @@index([courseId, createdAt(sort: Desc)])
+  @@index([courseId, isDeleted])
+  @@index([userId])
+  @@map("reviews")
+}
+
+model ReviewFlag {
+  id               String           @id @default(uuid())
+  reviewId         String           @map("review_id")
+  reason           ReviewFlagReason
+  status           ReviewFlagStatus @default(OPEN)
+  reportedByUserId String?          @map("reported_by_user_id")
+  note             String?          @db.Text
+  createdAt        DateTime         @default(now()) @map("created_at")
+  resolvedAt       DateTime?        @map("resolved_at")
+
+  review   Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  reporter User?  @relation("ReviewFlagReporter", fields: [reportedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([reviewId, reportedByUserId])
+  @@index([status, createdAt])
+  @@index([reviewId])
+  @@map("review_flags")
+}
+
+/// 1:1 rating projection owned by the Review context (not the Course aggregate).
+model CourseRatingSummary {
+  courseId    BigInt   @id @map("course_id")
+  ratingAvg   Decimal  @default(0) @map("rating_avg") @db.Decimal(3, 2)
+  ratingCount Int      @default(0) @map("rating_count")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@map("course_rating_summaries")
+}
+
+// ── Phase 7: Media context (video assets) ────────────────────────────────────
+
+enum VideoAssetStatus {
+  AWAITING_UPLOAD
+  UPLOADED
+  TRANSCODING
+  READY
+  FAILED
+}
+
+enum VideoProvider {
+  mux
+  cloudflare
+}
+
+// Lifecycle of the Mux MP4 *static rendition* (separate from the asset itself).
+// Renditions are prepared asynchronously, so this is nullable until requested.
+enum Mp4RenditionStatus {
+  PENDING
+  READY
+  FAILED
+}
+
+/// Media context aggregate. instructorId/courseId/lessonId are cross-context
+/// VALUE references (no Prisma relation/FK). lessonId is unique → at most one
+/// video per lesson. uploadId/assetId are unique for idempotent webhook lookups.
+model VideoAsset {
+  id           String           @id @default(uuid())
+  instructorId BigInt           @map("instructor_id")
+  courseId     BigInt           @map("course_id")
+  lessonId     BigInt?          @unique(map: "video_assets_lesson_id_key") @map("lesson_id")
+  status       VideoAssetStatus @default(AWAITING_UPLOAD)
+  provider     VideoProvider    @default(mux)
+
+  uploadId      String? @unique(map: "video_assets_upload_id_key") @map("upload_id")
+  assetId       String? @unique(map: "video_assets_asset_id_key") @map("asset_id")
+  playbackId    String? @map("playback_id")
+  durationSecs  Int?    @map("duration_secs")
+  thumbnailUrl  String? @map("thumbnail_url") @db.Text
+  fileSizeBytes BigInt? @map("file_size_bytes")
+  failureReason String? @map("failure_reason") @db.Text
+
+  // AI-pipeline source: the Mux MP4 static rendition the pipeline pulls for
+  // Whisper. Nullable because the rendition may be prepared after asset.ready.
+  mp4RenditionUrl    String?             @map("mp4_rendition_url") @db.Text
+  mp4RenditionStatus Mp4RenditionStatus? @map("mp4_rendition_status")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([instructorId])
+  @@index([courseId])
+  @@index([status])
+  @@index([status, createdAt])
+  @@map("video_assets")
+}
+
+// ── Phase 9: AI Pipeline integration (NexaLearn-owned) ───────────────────────
+// GenerationJob + Transcript are written ONLY by NexaLearn in response to Mux
+// webhooks and pipeline callbacks. The AI pipeline never writes these tables —
+// it returns JSON and NexaLearn maps it. See docs/integration/AI_PIPELINE_INTEGRATION.md.
+
+enum GenerationJobStatus {
+  QUEUED
+  PROCESSING
+  READY_FOR_REVIEW
+  FAILED
+}
+
+enum TranscriptStatus {
+  PENDING
+  READY
+  FAILED
+}
+
+/// One video → questions generation run. lessonId/videoAssetId are cross-context
+/// VALUE references (no Prisma relation/FK), mirroring VideoAsset and
+/// Lesson.videoAssetId. Not unique on lessonId: re-generation creates new jobs.
+/// externalJobId is the pipeline's id, unique for idempotent callback lookups.
+model GenerationJob {
+  id            String              @id @default(uuid())
+  lessonId      BigInt              @map("lesson_id")
+  videoAssetId  String              @map("video_asset_id")
+  status        GenerationJobStatus @default(QUEUED)
+  externalJobId String?             @unique(map: "generation_jobs_external_job_id_key") @map("external_job_id")
+  attempt       Int                 @default(0)
+  failureReason String?             @map("failure_reason") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([lessonId])
+  @@index([status])
+  @@index([status, createdAt])
+  @@map("generation_jobs")
+}
+
+/// Whisper transcript for a lesson. lessonId is a cross-context VALUE reference
+/// (no FK) and unique → one transcript per lesson. Stored when a pipeline
+/// callback is applied; segments holds timestamped chunks for captions/chat.
+model Transcript {
+  id        String           @id @default(uuid())
+  lessonId  BigInt           @unique(map: "transcripts_lesson_id_key") @map("lesson_id")
+  status    TranscriptStatus @default(PENDING)
+  language  String           @db.VarChar(16)
+  fullText  String           @map("full_text") @db.Text
+  segments  Json
+  vttUrl    String?          @map("vtt_url") @db.Text
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+
+  @@map("transcripts")
+}
+
+// ── Phase 8: Assessment & Quiz System (separate bounded context) ─────────────
+// Quiz/Question/QuestionOption = authoring aggregate (BigInt, instructor-owned).
+// QuizAttempt/AttemptAnswer    = runtime aggregate (uuid, student-owned).
+// CHECK constraints + the RESTRICT FKs on attempt_answers are added by hand in
+// the migration SQL (Prisma's schema DSL cannot express them). Use `migrate`,
+// not `db push`, on this project so they are not reported as drift.
+
+enum QuestionType {
+  MULTIPLE_CHOICE
+  TRUE_FALSE
+  SHORT_ANSWER
+}
+
+enum GradingStatus {
+  PENDING
+  COMPLETED
+  FAILED
+}
+
+enum QuizAttemptStatus {
+  IN_PROGRESS
+  SUBMITTED
+  GRADED
+  ABANDONED
+}
+
+// Authoring lifecycle for AI-generated quizzes. Additive layer on top of the
+// existing isPublished flag (which remains the authoritative "is it live" gate):
+// AI quizzes go PROCESSING → READY_FOR_REVIEW; an instructor reviews, then
+// flips isPublished. Instructor-authored quizzes default to DRAFT and are
+// unaffected. See docs/integration/AI_PIPELINE_INTEGRATION.md §2.
+enum QuizStatus {
+  DRAFT
+  PROCESSING
+  READY_FOR_REVIEW
+  PUBLISHED
+}
+
+enum QuestionSource {
+  AI_GENERATED
+  INSTRUCTOR
+}
+
+model Quiz {
+  id            BigInt     @id @default(autoincrement())
+  lessonId      BigInt     @map("lesson_id")
+  title         String     @db.VarChar(200)
+  description   String?    @db.Text
+  passingScore  Int        @default(70) @map("passing_score")
+  totalMarks    Int        @default(0) @map("total_marks")
+  timeLimitMins Int?       @map("time_limit_mins")
+  maxAttempts   Int?       @map("max_attempts")
+  status        QuizStatus @default(DRAFT)
+  isPublished   Boolean    @default(false) @map("is_published")
+  isDeleted     Boolean    @default(false) @map("is_deleted")
+  createdAt     DateTime   @default(now()) @map("created_at")
+  updatedAt     DateTime   @updatedAt @map("updated_at")
+
+  lesson    Lesson        @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  questions Question[]
+  attempts  QuizAttempt[]
+
+  @@unique([lessonId])
+  @@index([isPublished])
+  @@index([status])
+  @@map("quizzes")
+}
+
+model Question {
+  id            BigInt         @id @default(autoincrement())
+  quizId        BigInt         @map("quiz_id")
+  questionText  String         @map("question_text") @db.Text
+  type          QuestionType
+  points        Int            @default(1)
+  orderIndex    Int            @map("order_index")
+  source        QuestionSource @default(INSTRUCTOR)
+  justification String?        @db.Text
+  createdAt     DateTime       @default(now()) @map("created_at")
+
+  quiz    Quiz             @relation(fields: [quizId], references: [id], onDelete: Cascade)
+  options QuestionOption[]
+  answers AttemptAnswer[]
+
+  @@unique([quizId, orderIndex])
+  @@index([quizId])
+  @@map("questions")
+}
+
+model QuestionOption {
+  id         BigInt  @id @default(autoincrement())
+  questionId BigInt  @map("question_id")
+  optionText String  @map("option_text") @db.Text
+  isCorrect  Boolean @map("is_correct")
+  orderIndex Int     @map("order_index")
+
+  question Question        @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  answers  AttemptAnswer[]
+
+  @@index([questionId])
+  @@map("question_options")
+}
+
+model QuizAttempt {
+  id          String            @id @default(uuid())
+  quizId      BigInt            @map("quiz_id")
+  userId      String            @map("user_id")
+  status      QuizAttemptStatus @default(IN_PROGRESS)
+  score       Int               @default(0)
+  isPassed    Boolean           @default(false) @map("is_passed")
+  startedAt   DateTime          @default(now()) @map("started_at")
+  completedAt DateTime?         @map("completed_at")
+  expiresAt   DateTime?         @map("expires_at")
+
+  quiz    Quiz            @relation(fields: [quizId], references: [id], onDelete: Restrict)
+  user    User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  answers AttemptAnswer[]
+
+  @@index([quizId, userId])
+  @@index([userId])
+  @@index([status, expiresAt])
+  @@index([quizId, status])
+  @@map("quiz_attempts")
+}
+
+model AttemptAnswer {
+  id               String        @id @default(uuid())
+  attemptId        String        @map("attempt_id")
+  questionId       BigInt        @map("question_id")
+  selectedOptionId BigInt?       @map("selected_option_id")
+  textAnswer       String?       @map("text_answer") @db.Text
+  isCorrect        Boolean?      @map("is_correct")
+  gradingStatus    GradingStatus @default(COMPLETED) @map("grading_status")
+
+  attempt        QuizAttempt     @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  question       Question        @relation(fields: [questionId], references: [id], onDelete: Restrict)
+  selectedOption QuestionOption? @relation(fields: [selectedOptionId], references: [id], onDelete: Restrict)
+
+  @@unique([attemptId, questionId])
+  @@index([attemptId])
+  @@map("attempt_answers")
+}
+
+// ── Phase 9: Discussion & Q&A ─────────────────────────────────────────────────
+// lesson_id / course_id are by-value references (no FK) to avoid cross-context
+// coupling, mirroring how courseId/instructorId are referenced elsewhere.
+
+model DiscussionThread {
+  id             String   @id @default(uuid())
+  lessonId       BigInt   @map("lesson_id")
+  courseId       BigInt   @map("course_id")
+  authorId       String   @map("author_id")
+  title          String   @db.VarChar(300)
+  body           String   @db.Text
+  isResolved     Boolean  @default(false) @map("is_resolved")
+  isPinned       Boolean  @default(false) @map("is_pinned")
+  pinnedByUserId String?  @map("pinned_by_user_id")
+  isHidden       Boolean  @default(false) @map("is_hidden")
+  upvoteCount    Int      @default(0) @map("upvote_count")
+  postCount      Int      @default(0) @map("post_count")
+  version        Int      @default(0)
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  author   User                     @relation("DiscussionThreadAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  pinnedBy User?                    @relation("DiscussionThreadPinnedBy", fields: [pinnedByUserId], references: [id], onDelete: SetNull)
+  posts    DiscussionPost[]
+  upvotes  DiscussionThreadUpvote[]
+
+  @@index([lessonId, isResolved, isPinned])
+  @@index([courseId])
+  @@index([authorId])
+  @@index([lessonId, createdAt(sort: Desc)])
+  @@index([courseId, isResolved, createdAt])
+  @@map("discussion_threads")
+}
+
+model DiscussionPost {
+  id               String   @id @default(uuid())
+  threadId         String   @map("thread_id")
+  authorId         String   @map("author_id")
+  body             String   @db.Text
+  isInstructorPost Boolean  @default(false) @map("is_instructor_post")
+  isAccepted       Boolean  @default(false) @map("is_accepted")
+  isHidden         Boolean  @default(false) @map("is_hidden")
+  upvoteCount      Int      @default(0) @map("upvote_count")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  thread  DiscussionThread       @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  author  User                   @relation("DiscussionPostAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  upvotes DiscussionPostUpvote[]
+
+  @@index([threadId, createdAt])
+  @@index([authorId])
+  @@map("discussion_posts")
+}
+
+model DiscussionThreadUpvote {
+  userId    String   @map("user_id")
+  threadId  String   @map("thread_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  thread DiscussionThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  user   User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, threadId])
+  @@index([threadId])
+  @@map("discussion_thread_upvotes")
+}
+
+model DiscussionPostUpvote {
+  userId    String   @map("user_id")
+  postId    String   @map("post_id")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  post DiscussionPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  user User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, postId])
+  @@index([postId])
+  @@map("discussion_post_upvotes")
+}
+
+// ── In-app notifications (introduced in Phase 9) ──────────────────────────────
+// The pre-Phase-9 notifications context was email-only; this table backs the
+// in-app notification feed the Discussion Q&A feature requires.
+
+enum NotificationType {
+  QUESTION_ASKED
+  QUESTION_ANSWERED
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  userId    String           @map("user_id")
+  type      NotificationType
+  title     String           @db.VarChar(300)
+  body      String           @db.Text
+  data      Json?
+  isRead    Boolean          @default(false) @map("is_read")
+  createdAt DateTime         @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead, createdAt])
+  @@map("notifications")
+}

@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: nexa-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: identity_db
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - '5432:5432' # Exposed for local DB inspection (e.g., DBeaver)
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d identity_db']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: nexa-redis
+    restart: unless-stopped
+    ports:
+      - '6379:6379' # Exposed for local cache inspection
+    command: ['redis-server', '--appendonly', 'yes']
+    volumes:
+      - redis_data:/data
+    networks:
+      - app-network
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://postgres:postgres@postgres:5432/identity_db
+      - MUX_TOKEN_ID=${MUX_TOKEN_ID}
+      - MUX_TOKEN_SECRET=${MUX_TOKEN_SECRET}
+      - MUX_SIGNING_KEY_ID=${MUX_SIGNING_KEY_ID}
+      - MUX_SIGNING_PRIVATE_KEY=${MUX_SIGNING_PRIVATE_KEY}
+      - MUX_WEBHOOK_SECRET=${MUX_WEBHOOK_SECRET}
+    deploy:
+      replicas: 1
+    networks:
+      - app-network
+    depends_on:
+      postgres:
+        condition: service_healthy # Waits for DB to be fully ready
+      redis:
+        condition: service_healthy # Waits for Redis to be fully ready
+
+  nginx:
+    image: nginx:alpine
+    container_name: nexa-nginx
+    ports:
+      - '80:80'
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - app-network
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  redis_data:
+
+networks:
+  app-network:
+    driver: bridge
