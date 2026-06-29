@@ -34,6 +34,7 @@ import { GetEnrolledStudentsUseCase } from '../../application/use-cases/get-enro
 import { GetLessonEngagementUseCase } from '../../application/use-cases/get-lesson-engagement.use-case';
 import { GetQuizStatsUseCase } from '../../application/use-cases/get-quiz-stats.use-case';
 import { GetRevenueBreakdownUseCase } from '../../application/use-cases/get-revenue-breakdown.use-case';
+import { PrismaService } from '../../../prisma/prisma.service';
 import { InstructorRoleGuard } from '../guards/instructor-role.guard';
 import {
   AnalyticsDateRangeQueryDto,
@@ -49,6 +50,7 @@ import {
 @ApiForbiddenResponse({ description: 'Not an instructor.' })
 export class AnalyticsController {
   constructor(
+    private readonly prisma: PrismaService,
     private readonly getCourseSummaries: GetCourseSummariesUseCase,
     private readonly getCourseDetail: GetCourseDetailAnalyticsUseCase,
     private readonly getLessonEngagement: GetLessonEngagementUseCase,
@@ -61,14 +63,24 @@ export class AnalyticsController {
    * The instructor identity is ALWAYS derived from the JWT (user.sub), never
    * from the request. Course.instructorId is a BigInt; ownership of each
    * courseId is enforced inside the query service (404 when not owned).
+   *
+   * Supports two conventions:
+   *  1. Numeric sub (test convention) — used directly as BigInt.
+   *  2. UUID sub (production) — looked up via InstructorProfile.userId
+   *     to obtain the auto-increment BigInt id.
    */
-  private instructorId(user: { sub: string }): bigint {
-    try {
+  private async instructorId(user: { sub: string }): Promise<bigint> {
+    if (/^\d+$/.test(user.sub)) {
       return BigInt(user.sub);
-    } catch {
-      // A non-numeric subject can never own a BigInt-keyed course.
+    }
+    const profile = await this.prisma.instructorProfile.findUnique({
+      where: { userId: user.sub },
+      select: { id: true },
+    });
+    if (!profile) {
       throw new BadRequestException('Invalid instructor identity.');
     }
+    return profile.id;
   }
 
   private parseCourseId(courseId: string): bigint {
@@ -84,8 +96,8 @@ export class AnalyticsController {
     description: 'One batched aggregation across the instructor\'s courses (no per-course fan-out). Sorted by enrollments DESC.',
   })
   @ApiOkResponse({ type: [CourseSummaryDto] })
-  listSummaries(@CurrentUser() user: { sub: string }): Promise<CourseSummaryDto[]> {
-    return this.getCourseSummaries.execute({ instructorId: this.instructorId(user) });
+  async listSummaries(@CurrentUser() user: { sub: string }): Promise<CourseSummaryDto[]> {
+    return this.getCourseSummaries.execute({ instructorId: await this.instructorId(user) });
   }
 
   @Get(':courseId')
@@ -98,7 +110,7 @@ export class AnalyticsController {
   @ApiQuery({ name: 'to', required: false, example: '2026-06-30' })
   @ApiOkResponse({ type: CourseDetailAnalyticsDto })
   @ApiNotFoundResponse({ description: 'Course not found or not owned by this instructor.' })
-  courseDetail(
+  async courseDetail(
     @CurrentUser() user: { sub: string },
     @Param('courseId') courseId: string,
     @Query() query: AnalyticsDateRangeQueryDto,
@@ -117,7 +129,7 @@ export class AnalyticsController {
     }
 
     return this.getCourseDetail.execute({
-      instructorId: this.instructorId(user),
+      instructorId: await this.instructorId(user),
       courseId: this.parseCourseId(courseId),
       dateFilter,
     });
@@ -131,12 +143,12 @@ export class AnalyticsController {
   @ApiParam({ name: 'courseId', example: '101' })
   @ApiOkResponse({ type: [LessonEngagementDto] })
   @ApiNotFoundResponse({ description: 'Course not found or not owned by this instructor.' })
-  lessonEngagement(
+  async lessonEngagement(
     @CurrentUser() user: { sub: string },
     @Param('courseId') courseId: string,
   ): Promise<LessonEngagementDto[]> {
     return this.getLessonEngagement.execute({
-      instructorId: this.instructorId(user),
+      instructorId: await this.instructorId(user),
       courseId: this.parseCourseId(courseId),
     });
   }
@@ -150,13 +162,13 @@ export class AnalyticsController {
   @ApiQuery({ name: 'year', required: false, example: 2026 })
   @ApiOkResponse({ type: RevenueBreakdownDto })
   @ApiNotFoundResponse({ description: 'Course not found or not owned by this instructor.' })
-  revenue(
+  async revenue(
     @CurrentUser() user: { sub: string },
     @Param('courseId') courseId: string,
     @Query() query: RevenueQueryDto,
   ): Promise<RevenueBreakdownDto> {
     return this.getRevenueBreakdown.execute({
-      instructorId: this.instructorId(user),
+      instructorId: await this.instructorId(user),
       courseId: this.parseCourseId(courseId),
       year: query.year,
     });
@@ -172,13 +184,13 @@ export class AnalyticsController {
   @ApiQuery({ name: 'limit', required: false, example: 25 })
   @ApiOkResponse({ type: PaginatedStudentsDto })
   @ApiNotFoundResponse({ description: 'Course not found or not owned by this instructor.' })
-  students(
+  async students(
     @CurrentUser() user: { sub: string },
     @Param('courseId') courseId: string,
     @Query() query: StudentsQueryDto,
   ): Promise<PaginatedStudentsDto> {
     return this.getEnrolledStudents.execute({
-      instructorId: this.instructorId(user),
+      instructorId: await this.instructorId(user),
       courseId: this.parseCourseId(courseId),
       cursor: query.cursor,
       limit: query.limit,
@@ -193,12 +205,12 @@ export class AnalyticsController {
   @ApiParam({ name: 'courseId', example: '101' })
   @ApiOkResponse({ type: [QuizStatsDto] })
   @ApiNotFoundResponse({ description: 'Course not found or not owned by this instructor.' })
-  quizStats(
+  async quizStats(
     @CurrentUser() user: { sub: string },
     @Param('courseId') courseId: string,
   ): Promise<QuizStatsDto[]> {
     return this.getQuizStats.execute({
-      instructorId: this.instructorId(user),
+      instructorId: await this.instructorId(user),
       courseId: this.parseCourseId(courseId),
     });
   }
