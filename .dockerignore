@@ -1,0 +1,49 @@
+# Dependency directories
+node_modules/
+
+# Build outputs (if copied accidentally)
+dist/
+build/
+
+# Logs
+npm-debug.log
+yarn-error.log
+pnpm-debug.log
+logs/
+*.log
+
+# Environment variables (NEVER copy secrets into the image)
+.env
+.env.*
+!.env.example
+
+# Git
+.git/
+.gitignore
+
+# Docker configuration files (they don't need to be inside the container)
+Dockerfile
+.dockerignore
+docker-compose.yml
+docker-compose.override.yml
+
+# Tests and Coverage (not needed for production)
+coverage/
+test/
+.nyc_output/
+jest.config.*
+jest-e2e.json
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Linting and Formatting configs
+eslint.config.mjs
+.prettierrc
+.prettierignore
+
+# Documentation
+README.md
+*.md
