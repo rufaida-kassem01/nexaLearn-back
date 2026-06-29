@@ -61,7 +61,7 @@ model InstructorApplication {
 
 /// Instructor profile displayed on course pages.
 model InstructorProfile {
-  id          String   @id @default(uuid())
+  id          BigInt   @id @default(autoincrement())
   userId      String   @unique @map("user_id")
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   displayName String?  @map("display_name") @db.VarChar(100)
@@ -72,6 +72,8 @@ model InstructorProfile {
   isPublic    Boolean  @default(true) @map("is_public")
   createdAt   DateTime @default(now()) @map("created_at")
   updatedAt   DateTime @updatedAt @map("updated_at")
+
+  courses Course[]
 
   @@map("instructor_profiles")
 }
@@ -410,8 +412,9 @@ enum ReviewFlagStatus {
 
 model Course {
   id               BigInt       @id @default(autoincrement())
-  instructorId     BigInt
-  categoryId       BigInt?
+  instructorId     BigInt       @map("instructor_id")
+  instructor       InstructorProfile @relation(fields: [instructorId], references: [id])
+  categoryId       BigInt?      @map("category_id")
   title            String       @db.VarChar(200)
   subtitle         String?      @db.VarChar(300)
   description      String?      @db.Text
