@@ -71,6 +71,50 @@ async function main() {
     },
   });
 
+  // ─── ADMIN USER ────────────────────────────────────────────────────────────
+  const adminUser = await prisma.user.upsert({
+    where: { email: 'admin@test.com' },
+    update: {},
+    create: {
+      username: 'admin_test',
+      email: 'admin@test.com',
+      passwordHash,
+      firstName: 'Platform',
+      lastName: 'Admin',
+      isVerified: true,
+    },
+  });
+  await prisma.userRole.upsert({
+    where: { userId_roleId: { userId: adminUser.id, roleId: roles[RoleName.ADMIN] } },
+    update: {},
+    create: { userId: adminUser.id, roleId: roles[RoleName.ADMIN] },
+  });
+
+  // ─── ADDITIONAL STUDENT USERS ─────────────────────────────────────────────
+  const extraStudentDefs = [
+    { username: 'alice_wonder', email: 'alice@test.com', firstName: 'Alice', lastName: 'Wonder' },
+    { username: 'bob_builder', email: 'bob@test.com', firstName: 'Bob', lastName: 'Builder' },
+  ];
+  for (const def of extraStudentDefs) {
+    const u = await prisma.user.upsert({
+      where: { email: def.email },
+      update: {},
+      create: {
+        username: def.username,
+        email: def.email,
+        passwordHash,
+        firstName: def.firstName,
+        lastName: def.lastName,
+        isVerified: true,
+      },
+    });
+    await prisma.userRole.upsert({
+      where: { userId_roleId: { userId: u.id, roleId: roles[RoleName.STUDENT] } },
+      update: {},
+      create: { userId: u.id, roleId: roles[RoleName.STUDENT] },
+    });
+  }
+
   // ─── 4 NEW INSTRUCTORS ────────────────────────────────────────────────────
   interface InstructorDef {
     username: string;
@@ -1365,7 +1409,7 @@ async function main() {
 
   console.log('\n=== SEED COMPLETE ===');
   console.log(`  Roles: ${Object.keys(roles).length}`);
-  console.log(`  Users: ${5 + 1} (student + educator + 4 instructors)`);
+  console.log(`  Users: ${5 + 1 + 2 + 1} (2 students + educator + 4 instructors + admin)`);
   console.log(`  Categories: ${categoryDefs.length}`);
   console.log(`  Courses: ${createdCourses.length + 1} (Learning Git + 12 new)`);
 }
