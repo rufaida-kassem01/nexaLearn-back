@@ -49,6 +49,8 @@ services:
       - MUX_SIGNING_KEY_ID=${MUX_SIGNING_KEY_ID}
       - MUX_SIGNING_PRIVATE_KEY=${MUX_SIGNING_PRIVATE_KEY}
       - MUX_WEBHOOK_SECRET=${MUX_WEBHOOK_SECRET}
+    ports:
+      - '3000:3000'
     deploy:
       replicas: 1
     networks:
